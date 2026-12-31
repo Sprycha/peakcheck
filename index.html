@@ -1926,6 +1926,7 @@ function renderOverviewTab(c){
   return `
   ${renderClientInfoCard(c)}
   ${renderCopyToClientCard(c)}
+  ${renderMetricsSnapshotCard(c)}
   <div class="grid cards-3" style="margin-bottom:16px;">
     <div class="card"><div class="stat-label">Current Weight</div><div class="stat-value">${hasWeight(lc)?lc.weight:'—'} kg</div><div class="stat-delta ${delta<0?'delta-pos':'delta-neg'}">${delta>0?'+':''}${delta} kg since start</div></div>
     <div class="card"><div class="stat-label">Overall Adherence (last check-in)</div><div class="stat-value">${(lc.overallAdherence||0).toFixed(1)}/5</div></div>
@@ -1983,19 +1984,175 @@ function initWeightChart(){
 /* ======================================================================
    CHECK-IN HISTORY TAB
    ====================================================================== */
+/* ---- Coach-selectable metrics for the history table + overview snapshot ----
+   ids: 'weight', 'adherence', 'd:<dailyFieldKey>', 'q:<checkinQuestionKey>' */
+const HISTORY_METRICS_DEFAULT = ['weight','d:steps','d:sleepHrs','adherence'];
+let historyMetricsPanelOpen = false;
+function historyMetricOptions(){
+  const opts = [{id:'weight', label:'Weight (kg)', group:'General'}, {id:'adherence', label:'Overall Adherence', group:'General'}];
+  DAILY_FIELDS.forEach(f=>{
+    const kind = f.t==='number' ? 'Avg' : (f.t==='select' && (f.opts||[]).includes('Yes') ? 'Yes days' : (f.t==='text' ? 'Entries' : null));
+    if(kind) opts.push({id:'d:'+f.k, label:`${f.l} (${kind})`, group:'Daily Tracker'});
+  });
+  CHECKIN_QUESTIONS.forEach(q=> opts.push({id:'q:'+q.key, label:q.label, group:'Check-In Questions'}));
+  return opts;
+}
+function getHistoryMetrics(){
+  let ids = null;
+  if(myOrg && Array.isArray(myOrg.history_metrics)) ids = myOrg.history_metrics;
+  if(!ids){ try{ const s = JSON.parse(localStorage.getItem('peakcheck_history_metrics')||'null'); if(Array.isArray(s)) ids = s; }catch(e){} }
+  if(!ids) ids = HISTORY_METRICS_DEFAULT;
+  const valid = historyMetricOptions();
+  return ids.map(id=>valid.find(o=>o.id===id)).filter(Boolean);
+}
+function historyMetricShort(o){ return o.label.replace(/\s*\((Avg|Yes days|Entries)\)$/,''); }
+function historyMetricValue(ci, id){
+  if(id==='weight') return hasWeight(ci) ? ci.weight+' kg' : '—';
+  if(id==='adherence') return ci.overallAdherence ? ci.overallAdherence+'/5' : '—';
+  if(id.startsWith('d:')){
+    const key = id.slice(2), f = DAILY_FIELDS.find(x=>x.k===key); if(!f) return '—';
+    const days = ci.days || [];
+    if(f.t==='number'){
+      const vals = days.map(d=>parseFloat(d && d[key])).filter(v=>!isNaN(v) && v>0);
+      if(!vals.length) return '—';
+      const avg = vals.reduce((a,b)=>a+b,0)/vals.length;
+      return avg>=100 ? Math.round(avg).toLocaleString() : (Math.round(avg*10)/10).toString();
+    }
+    if(f.t==='select') return days.filter(d=>d && d[key]==='Yes').length + '/' + days.length;
+    const entries = days.map(d=>d && d[key]).filter(v=>v!==undefined && v!==null && String(v).trim()!=='');
+    return entries.length ? escapeHtml(entries.join(', ')) : '—';
+  }
+  if(id.startsWith('q:')){ const v = ci[id.slice(2)]; return (v===undefined||v===null||v==='') ? '—' : escapeHtml(String(v)); }
+  return '—';
+}
+function resetHistColWidths(){ try{ localStorage.removeItem(COL_STORES.hist); }catch(e){} render(); }
+
+/* ---- Export all check-in data (Excel / PDF) ---- */
+function exportFileBase(c){ return `${(c.name||'client').replace(/[^\w\-]+/g,'_')}_checkins_${new Date().toISOString().slice(0,10)}`; }
+function exportRows(c){
+  const cis = c.checkins.slice();
+  const summary = cis.map(ci=>{
+    const r = { 'Week':ci.week, 'Date':ci.date, 'Weight (kg)': hasWeight(ci)?ci.weight:'', 'Overall Adherence': ci.overallAdherence||'', 'Reviewed': ci.coachReviewed?'Yes':'No' };
+    DAILY_FIELDS.forEach(f=>{ if(f.t==='number'||(f.t==='select'&&(f.opts||[]).includes('Yes'))) r[`${f.l} (${f.t==='number'?'avg':'Yes days'})`] = historyMetricValue(ci,'d:'+f.k); });
+    CHECKIN_QUESTIONS.forEach(q=>{ const v=ci[q.key]; r[q.label] = (v===undefined||v===null)?'':v; });
+    return r;
+  });
+  const daily = [];
+  cis.forEach(ci=>{ DAY_LABELS.forEach((lab,i)=>{ const d=(ci.days||[])[i]||{}; const r={ 'Week':ci.week, 'Check-in Date':ci.date, 'Day':lab }; DAILY_FIELDS.forEach(f=>{ r[f.l] = d[f.k]===undefined||d[f.k]===null ? '' : d[f.k]; }); daily.push(r); }); });
+  const feedback = [];
+  cis.forEach(ci=>(ci.messages||[]).forEach(m=>feedback.push({ 'Week':ci.week, 'From': m.sender==='coach'?'Coach':(c.name||'Client'), 'When': m.at?new Date(m.at).toLocaleString():'', 'Message':m.text })));
+  return { summary, daily, feedback };
+}
+function loadScriptOnce(src){
+  return new Promise((res,rej)=>{
+    if(document.querySelector(`script[data-lib="${src}"]`)){ const ex=document.querySelector(`script[data-lib="${src}"]`); if(ex.dataset.done) return res(); ex.addEventListener('load',()=>res()); return; }
+    const s=document.createElement('script'); s.src=src; s.dataset.lib=src; s.onload=()=>{ s.dataset.done='1'; res(); }; s.onerror=()=>rej(new Error('Could not load export library (check your internet connection)')); document.head.appendChild(s);
+  });
+}
+async function exportCheckinsExcel(clientId){
+  const c = getClient(clientId); if(!c || !c.checkins.length){ showToast('No check-ins to export', true); return; }
+  try{
+    if(typeof XLSX==='undefined') await loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js');
+    const { summary, daily, feedback } = exportRows(c);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summary), 'Check-Ins');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(daily), 'Daily Tracker');
+    if(feedback.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(feedback), 'Feedback');
+    XLSX.writeFile(wb, exportFileBase(c)+'.xlsx');
+    showToast('Excel file downloaded');
+  }catch(e){ showToast('Export failed: '+(e.message||e), true); }
+}
+function exportCheckinsPdf(clientId){
+  const c = getClient(clientId); if(!c || !c.checkins.length){ showToast('No check-ins to export', true); return; }
+  const { summary, daily } = exportRows(c);
+  const tbl = (rows)=> rows.length ? `<table><tr>${Object.keys(rows[0]).map(k=>`<th>${escapeHtml(k)}</th>`).join('')}</tr>${rows.map(r=>`<tr>${Object.values(r).map(v=>`<td>${escapeHtml(String(v))}</td>`).join('')}</tr>`).join('')}</table>` : '';
+  const perCheckin = c.checkins.slice().reverse().map(ci=>{
+    const dRows = daily.filter(r=>r.Week===ci.week && r['Check-in Date']===ci.date).map(r=>{ const o={...r}; delete o.Week; delete o['Check-in Date']; return o; });
+    const qa = CHECKIN_QUESTIONS.map(q=>{ const v=ci[q.key]; return (v===undefined||v==='')?'':`<div class="qa"><b>${escapeHtml(q.label)}</b> ${escapeHtml(String(v))}</div>`; }).join('');
+    const fb = (ci.messages||[]).map(m=>`<div class="qa"><b>${m.sender==='coach'?'Coach':escapeHtml(c.name||'Client')}:</b> ${escapeHtml(m.text)}</div>`).join('');
+    return `<div class="ci"><h2>Check-In ${escapeHtml(String(ci.week))} — ${escapeHtml(ci.date||'')}</h2>${tbl(dRows)}${qa?`<h3>Answers</h3>${qa}`:''}${fb?`<h3>Feedback</h3>${fb}`:''}</div>`;
+  }).join('');
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(exportFileBase(c))}</title><style>
+    body{font-family:Arial,Helvetica,sans-serif;color:#111;font-size:11px;margin:18px;}
+    h1{font-size:20px;margin:0 0 2px;} h2{font-size:14px;margin:0 0 6px;} h3{font-size:12px;margin:10px 0 4px;}
+    .sub{color:#666;margin-bottom:14px;} table{border-collapse:collapse;width:100%;margin-bottom:8px;} th,td{border:1px solid #ccc;padding:3px 5px;text-align:left;vertical-align:top;word-break:break-word;} th{background:#eee;font-size:10px;}
+    .ci{page-break-before:always;} .qa{margin:2px 0;} @page{size:landscape;margin:10mm;}
+  </style></head><body><h1>${escapeHtml(c.name||'Client')} — Check-In Report</h1><div class="sub">Exported ${new Date().toLocaleDateString()} · ${c.checkins.length} check-in${c.checkins.length===1?'':'s'}</div>
+  <h2>Summary</h2>${tbl(summary)}${perCheckin}</body></html>`;
+  const old = document.getElementById('pdfExportFrame'); if(old) old.remove();
+  const fr = document.createElement('iframe'); fr.id='pdfExportFrame'; fr.style.cssText='position:fixed;right:0;bottom:0;width:0;height:0;border:0;';
+  document.body.appendChild(fr);
+  fr.srcdoc = html;
+  fr.onload = ()=>{ try{ fr.contentWindow.focus(); fr.contentWindow.print(); }catch(e){ showToast('Could not open print dialog', true); } };
+  showToast('In the print window choose "Save as PDF"');
+}
+function toggleHistoryMetricsPanel(){ historyMetricsPanelOpen = !historyMetricsPanelOpen; render(); }
+function historyMetricsPanelHTML(){
+  const chosen = getHistoryMetrics().map(o=>o.id);
+  const groups = {};
+  historyMetricOptions().forEach(o=>{ (groups[o.group] = groups[o.group] || []).push(o); });
+  return `
+  <div class="card" style="margin-bottom:12px;">
+    <h3 style="margin-bottom:4px;">Choose what to show</h3>
+    <p class="muted" style="font-size:12.5px;margin-top:0;">Ticked items appear as columns in the history table and in the Overview snapshot. Add new items (e.g. Blood Pressure, Blood Glucose) under <b>Daily Tracker Fields</b> or <b>Check-In Form</b> and they'll show up here.</p>
+    ${Object.keys(groups).map(g=>`
+      <div style="margin-bottom:10px;"><div class="stat-label" style="margin-bottom:6px;">${g}</div>
+        <div class="copy-checks">${groups[g].map(o=>`<label><input type="checkbox" class="hm-check" value="${escapeHtml(o.id)}" ${chosen.includes(o.id)?'checked':''}> ${escapeHtml(o.label)}</label>`).join('')}</div>
+      </div>`).join('')}
+    <div style="display:flex;gap:8px;margin-top:8px;">
+      <button type="button" class="btn btn-sm" onclick="saveHistoryMetrics()">Save</button>
+      <button type="button" class="btn-sm btn-ghost" onclick="resetHistoryMetrics()">Reset to default</button>
+      <button type="button" class="btn-sm btn-ghost" onclick="toggleHistoryMetricsPanel()">Cancel</button>
+    </div>
+  </div>`;
+}
+async function persistHistoryMetrics(ids){
+  try{ localStorage.setItem('peakcheck_history_metrics', JSON.stringify(ids)); }catch(e){}
+  if(myOrg){
+    const { error } = await sb.rpc('set_history_metrics', { metrics: ids });
+    if(error){ showToast('Saved on this device only (run the latest schema in Supabase to share it): '+error.message, true); return; }
+    myOrg.history_metrics = ids;
+  }
+  showToast('Check-in overview updated');
+}
+async function saveHistoryMetrics(){
+  const ids = Array.from(document.querySelectorAll('.hm-check:checked')).map(el=>el.value);
+  if(!ids.length){ showToast('Pick at least one item', true); return; }
+  await persistHistoryMetrics(ids);
+  historyMetricsPanelOpen = false; render();
+}
+async function resetHistoryMetrics(){
+  try{ localStorage.removeItem('peakcheck_history_metrics'); }catch(e){}
+  if(myOrg){ const { error } = await sb.rpc('set_history_metrics', { metrics: null }); if(!error) myOrg.history_metrics = null; }
+  historyMetricsPanelOpen = false; render(); showToast('Reset to default');
+}
+function renderMetricsSnapshotCard(c){
+  const lc = latestCheckin(c); if(!lc) return '';
+  const ms = getHistoryMetrics();
+  return `<div class="card" style="margin-bottom:16px;">
+    <h3 style="margin-bottom:10px;">Latest Check-In Snapshot — Week ${lc.week}</h3>
+    <div class="grid cards-3">${ms.map(o=>`<div><div class="stat-label">${escapeHtml(historyMetricShort(o))}</div><div class="stat-value" style="font-size:20px;">${historyMetricValue(lc,o.id)}</div></div>`).join('')}</div>
+  </div>`;
+}
 function renderCheckinsHistoryTab(c, isCoach){
   if(c.checkins.length===0) return `<div class="card"><div class="empty">No check-ins submitted yet.</div></div>`;
   photoGalleries = [];
+  const metrics = getHistoryMetrics();
   return `
-  <div class="table-wrap card">
-    <table>
-      <tr><th>Week</th><th>Date</th><th>Weight</th><th>Avg Steps</th><th>Avg Sleep</th><th>Overall Adherence</th></tr>
+  ${isCoach ? `<div style="display:flex;justify-content:flex-end;margin-bottom:8px;"><button type="button" class="btn-sm btn-ghost" onclick="toggleHistoryMetricsPanel()">&#9881; Customise overview</button></div>${historyMetricsPanelOpen ? historyMetricsPanelHTML() : ''}` : ''}
+  <div class="card" style="padding-bottom:6px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+      <div class="col-hint" style="margin:0;">Drag the edge of a heading to resize a column. <a href="#" onclick="resetHistColWidths();return false;">Reset widths</a></div>
+      <div style="display:flex;gap:6px;"><button type="button" class="btn-sm btn-ghost" onclick="exportCheckinsExcel('${c.id}')">&#11015; Excel</button><button type="button" class="btn-sm btn-ghost" onclick="exportCheckinsPdf('${c.id}')">&#11015; PDF</button></div>
+    </div>
+    <div class="table-wrap"><table class="daily-resizable" data-store="hist">
+      <colgroup><col data-col="h_week" style="width:${dailyColW('h_week','hist')}px"><col data-col="h_date" style="width:${dailyColW('h_date','hist')}px">${metrics.map(o=>`<col data-col="h_${escapeHtml(o.id)}" style="width:${dailyColW('h_'+o.id,'hist')}px">`).join('')}</colgroup>
+      <tr><th>Week<span class="col-grip" data-col="h_week"></span></th><th>Date<span class="col-grip" data-col="h_date"></span></th>${metrics.map(o=>`<th>${escapeHtml(historyMetricShort(o))}<span class="col-grip" data-col="h_${escapeHtml(o.id)}"></span></th>`).join('')}</tr>
       ${c.checkins.slice().reverse().map(ci=>`
         <tr>
-          <td>Week ${ci.week}</td><td>${ci.date}</td><td>${hasWeight(ci)?ci.weight+' kg':'—'}</td><td>${Math.round(dayAvg(ci.days,'steps')).toLocaleString()}</td>
-          <td>${dayAvg(ci.days,'sleepHrs').toFixed(1)}h</td><td>${ci.overallAdherence?ci.overallAdherence+'/5':'—'}</td>
+          <td>Week ${ci.week}</td><td>${ci.date}</td>${metrics.map(o=>`<td style="word-break:break-word;">${historyMetricValue(ci,o.id)}</td>`).join('')}
         </tr>`).join('')}
-    </table>
+    </table></div>
   </div>
   ${c.checkins.slice().reverse().map((ci)=>{
     const pg = buildCheckinPhotoGallery(ci);
@@ -2094,14 +2251,15 @@ function refreshDailyAvgs(){
 document.addEventListener('input', e=>{ if(e.target && /^d\d+_/.test(e.target.id||'')) refreshDailyAvgs(); });
 // Resizable columns: widths saved per field in this browser.
 const DAILY_COL_DEFAULT = 96, DAILY_COL_MIN = 44, DAILY_COL_MAX = 480;
-function dailyColWidths(){
-  try { return JSON.parse(localStorage.getItem('peakcheck_daily_cols')||'{}') || {}; } catch(e){ return {}; }
+const COL_STORES = { daily:'peakcheck_daily_cols', hist:'peakcheck_hist_cols' };
+function dailyColWidths(store){
+  try { return JSON.parse(localStorage.getItem(COL_STORES[store||'daily'])||'{}') || {}; } catch(e){ return {}; }
 }
-function saveDailyColWidth(key, w){
-  try { const m = dailyColWidths(); m[key] = w; localStorage.setItem('peakcheck_daily_cols', JSON.stringify(m)); } catch(e){}
+function saveDailyColWidth(key, w, store){
+  try { const m = dailyColWidths(store); m[key] = w; localStorage.setItem(COL_STORES[store||'daily'], JSON.stringify(m)); } catch(e){}
 }
-function dailyColW(key){
-  const w = dailyColWidths()[key];
+function dailyColW(key, store){
+  const w = dailyColWidths(store)[key];
   return (typeof w==='number' && w>=DAILY_COL_MIN) ? Math.min(w, DAILY_COL_MAX) : (key==='_day' ? 52 : DAILY_COL_DEFAULT);
 }
 function autoGrowTextareas(root){
@@ -2130,7 +2288,7 @@ document.addEventListener('pointerdown', e=>{
     document.removeEventListener('pointermove', move);
     document.removeEventListener('pointerup', up);
     g.classList.remove('active');
-    saveDailyColWidth(key, parseFloat(col.style.width)||startW);
+    saveDailyColWidth(key, parseFloat(col.style.width)||startW, tbl.dataset.store||'daily');
   };
   document.addEventListener('pointermove', move);
   document.addEventListener('pointerup', up);
